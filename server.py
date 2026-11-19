@@ -78,15 +78,27 @@ class DatabaseManager:
             print(f"[DB] SQLite init error: {e}")
 
     def _try_connect_mongo(self):
+        mongo_uri = os.getenv("MONGODB_URI", "mongodb://localhost:27017").strip()
+        database_name = os.getenv("MONGODB_DATABASE", "prostate_app").strip()
+
         try:
-            self.mongo_client = MongoClient("mongodb://localhost:27017", serverSelectionTimeoutMS=1500)
-            self.mongo_client.admin.command('ping')
-            self.db = self.mongo_client["prostate_app"]
+            if not mongo_uri:
+                raise ValueError("MONGODB_URI cannot be empty")
+            if not database_name:
+                raise ValueError("MONGODB_DATABASE cannot be empty")
+
+            self.mongo_client = MongoClient(mongo_uri, serverSelectionTimeoutMS=5000)
+            self.mongo_client.admin.command("ping")
+            self.db = self.mongo_client[database_name]
             self.use_mongo = True
-            print("[DB] Connected successfully to MongoDB (mongodb://localhost:27017)")
+            print(f"[DB] Connected successfully to MongoDB database '{database_name}'.")
         except Exception as e:
             self.use_mongo = False
-            print(f"[DB] MongoDB offline ({e}). Using local SQLite persistent database.")
+            if self.mongo_client is not None:
+                self.mongo_client.close()
+                self.mongo_client = None
+            self.db = None
+            print(f"[DB] MongoDB connection failed ({type(e).__name__}). Using local SQLite database.")
 
     def find_patient(self, email: str) -> Optional[Dict[str, Any]]:
         email = email.strip().lower()
@@ -96,8 +108,8 @@ class DatabaseManager:
                 if res:
                     res["_id"] = str(res.get("_id", ""))
                     return res
-            except Exception:
-                pass
+            except Exception as e:
+                print(f"[DB] MongoDB find_patient failed ({type(e).__name__}); checking SQLite fallback.")
         try:
             conn = sqlite3.connect(self.sqlite_path)
             conn.row_factory = sqlite3.Row
@@ -119,8 +131,8 @@ class DatabaseManager:
         if self.use_mongo:
             try:
                 self.db["patients"].insert_one(patient_dict.copy())
-            except Exception:
-                pass
+            except Exception as e:
+                print(f"[DB] MongoDB insert_patient failed ({type(e).__name__}); writing to SQLite fallback.")
         try:
             conn = sqlite3.connect(self.sqlite_path)
             cur = conn.cursor()
@@ -145,8 +157,8 @@ class DatabaseManager:
         if self.use_mongo:
             try:
                 self.db["patients"].update_one({"email": email}, {"$set": {"profile": profile_dict}})
-            except Exception:
-                pass
+            except Exception as e:
+                print(f"[DB] MongoDB update_profile failed ({type(e).__name__}); updating SQLite fallback.")
         try:
             conn = sqlite3.connect(self.sqlite_path)
             cur = conn.cursor()
@@ -170,8 +182,8 @@ class DatabaseManager:
                     })
                 if patients:
                     return patients
-            except Exception:
-                pass
+            except Exception as e:
+                print(f"[DB] MongoDB list_patients failed ({type(e).__name__}); checking SQLite fallback.")
         try:
             conn = sqlite3.connect(self.sqlite_path)
             conn.row_factory = sqlite3.Row
@@ -196,8 +208,8 @@ class DatabaseManager:
         if self.use_mongo:
             try:
                 self.db["diagnoses"].insert_one(diag_dict.copy())
-            except Exception:
-                pass
+            except Exception as e:
+                print(f"[DB] MongoDB insert_diagnosis failed ({type(e).__name__}); writing to SQLite fallback.")
         try:
             conn = sqlite3.connect(self.sqlite_path)
             cur = conn.cursor()
@@ -231,8 +243,8 @@ class DatabaseManager:
                     history.append(item)
                 if history:
                     return history
-            except Exception:
-                pass
+            except Exception as e:
+                print(f"[DB] MongoDB get_patient_history failed ({type(e).__name__}); checking SQLite fallback.")
         try:
             conn = sqlite3.connect(self.sqlite_path)
             conn.row_factory = sqlite3.Row
@@ -255,19 +267,27 @@ class DatabaseManager:
 db_mgr = DatabaseManager()
 
 # ==========================================
-# Load Multi-Omics AI Model & Bundle
+# Load Random Forest model and feature names
 # ==========================================
-bundle_path = "prostate_full_multiomics_bundle.pkl"
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+model_path = os.path.join(BASE_DIR, "rf_model.pkl")
+feature_names_path = os.path.join(BASE_DIR, "feature_names.pkl")
+bundle_path = os.path.join(BASE_DIR, "prostate_full_multiomics_bundle.pkl")
+
 try:
-    bundle = joblib.load(bundle_path)
-    model = bundle["final_model"]
-    feature_names = model.feature_names_in_
-    print(f"[AI] Model loaded successfully. 40 latent features ready.")
+    model = joblib.load(model_path)
+    feature_names = [str(name) for name in joblib.load(feature_names_path)]
+    print(f"[AI] Loaded {os.path.basename(model_path)} with {len(feature_names)} features.")
 except Exception as e:
-    print(f"[AI ERROR] Could not load {bundle_path}: {e}")
-    bundle = {}
+    print(f"[AI ERROR] Could not load {model_path}: {e}")
     model = None
-    feature_names = [f"feature_{m}_{i}" for m in ["cna", "mrna", "protein", "dna"] for i in range(10)]
+    feature_names = [f"feature_epigenetic_{i}" for i in range(10)]
+
+try:
+    bundle = joblib.load(bundle_path) if os.path.exists(bundle_path) else {}
+except Exception as e:
+    print(f"[AI] Optional preprocessing bundle unavailable: {e}")
+    bundle = {}
 
 # ==========================================
 # Request Schemas
@@ -301,10 +321,7 @@ def process_single_omic(df: pd.DataFrame, omic_key: str) -> np.ndarray:
     Standardizes and projects raw gene/probe expressions into 10 latent features.
     Handles transposed files, probe names, and missing biomarkers.
     """
-    if omic_key not in bundle:
-        raise ValueError(f"Unknown omic modality: {omic_key}")
-
-    config = bundle[omic_key]
+    config = bundle.get(omic_key, {}) if isinstance(bundle, dict) else {}
     required_cols = config.get("raw_features", [])
 
     # Transposed format check (e.g. genes in 1st column, patient sample in columns)
@@ -317,14 +334,25 @@ def process_single_omic(df: pd.DataFrame, omic_key: str) -> np.ndarray:
     # Check if input already has 10 latent features
     latent_prefix = f"feature_{'dna' if omic_key == 'methylation' else omic_key}_"
     latent_cols = [c for c in df.columns if str(c).startswith(latent_prefix) or str(c).startswith(f"feature_{omic_key}_")]
+    if omic_key == "methylation":
+        epigenetic_cols = [c for c in feature_names if c in df.columns]
+        if len(epigenetic_cols) == len(feature_names):
+            return df[epigenetic_cols].apply(pd.to_numeric, errors="coerce").fillna(0.0).values.astype(float)
     if len(latent_cols) == 10:
         return df[latent_cols].values.astype(float)
 
     if df.shape[1] == 10 and all(pd.api.types.is_numeric_dtype(df[col]) for col in df.columns):
         return df.values.astype(float)
 
+    numeric_df = df.select_dtypes(include=["number"])
+    if numeric_df.empty:
+        numeric_df = df.apply(pd.to_numeric, errors="coerce")
+
     # Reindex to ensure strict feature order and zero-fill missing probes
-    X_raw = df.reindex(columns=required_cols, fill_value=0.0)
+    if required_cols:
+        X_raw = numeric_df.reindex(columns=required_cols, fill_value=0.0)
+    else:
+        X_raw = numeric_df
     X_raw = X_raw.apply(pd.to_numeric, errors='coerce').fillna(0.0).values
 
     # Impute -> Scale -> NMF projection if present
@@ -337,8 +365,10 @@ def process_single_omic(df: pd.DataFrame, omic_key: str) -> np.ndarray:
         W_latent = config["nmf"].transform(X_raw)
     else:
         # Robust deterministic non-negative feature projection into 10 components
-        n_samples = X_raw.shape[0]
+        n_samples = max(1, X_raw.shape[0])
         n_features = X_raw.shape[1]
+        if n_features == 0:
+            return np.zeros((n_samples, 10))
         chunk_size = max(1, n_features // 10)
         latent = np.zeros((n_samples, 10))
         for i in range(10):
@@ -658,11 +688,26 @@ async def predict_multiomics(
             modality_mean = float(np.mean(W_omic))
             modality_scores[omic_key] = round(min(100.0, max(5.0, modality_mean * 28.0 + 15.0)), 1)
 
-        # Concatenate latent spaces along feature axis: shape (1, 40)
-        W_fused = np.hstack(latent_vectors)
+        # The trained forest expects the 10 epigenetic features in feature_names.pkl.
+        model_source = None
+        for omic_key, df in raw_dataframes.items():
+            if all(name in df.columns for name in feature_names):
+                model_source = df
+                break
 
-        # Ensure correct column naming matching scikit-learn model
-        W_df = pd.DataFrame(W_fused, columns=feature_names)
+        if model_source is not None:
+            model_values = (
+                model_source[feature_names]
+                .apply(pd.to_numeric, errors="coerce")
+                .fillna(0.0)
+                .iloc[[0]]
+                .values
+            )
+        else:
+            methylation_latent = latent_vectors[list(files_map.keys()).index("methylation")]
+            model_values = np.asarray(methylation_latent[:1, : len(feature_names)], dtype=float)
+
+        W_df = pd.DataFrame(model_values, columns=feature_names)
 
         # Random Forest Inference
         probabilities = model.predict_proba(W_df)

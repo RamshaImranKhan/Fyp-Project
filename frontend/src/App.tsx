@@ -13,7 +13,6 @@ import {
   FileSpreadsheet,
   FileText,
   FlaskConical,
-  HeartPulse,
   Info,
   Layers,
   Lock,
@@ -30,13 +29,12 @@ import {
   UploadCloud,
   User,
   UserCheck,
-  Users,
-  Zap
+  Users
 } from 'lucide-react'
 import './App.css'
 
 // Types
-type Tab = 'assessment' | 'sandbox' | 'registry' | 'explorer'
+type Tab = 'assessment' | 'registry' | 'explorer'
 type AuthMode = 'login' | 'signup'
 type WizardStep = 'auth' | 'clinical' | 'multiomics' | 'results'
 
@@ -132,7 +130,7 @@ interface DiagnosisHistoryItem {
   details?: any
 }
 
-const API_BASE = 'http://localhost:8000'
+const API_BASE = (import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000').replace(/\/+$/, '')
 
 const initialProfile: ClinicalProfile = {
   age: '65',
@@ -168,7 +166,6 @@ export default function App() {
   // Uploads & Prediction
   const [uploads, setUploads] = useState<UploadState>(initialUploads)
   const [isSubmitting, setIsSubmitting] = useState(false)
-  const [isSampleLoading, setIsSampleLoading] = useState(false)
   const [result, setResult] = useState<RiskResult | null>(null)
 
   // Patient Registry & History
@@ -304,13 +301,16 @@ export default function App() {
 
     if (currentUser?.email) {
       try {
-        await fetch(`${API_BASE}/profile`, {
+        const res = await fetch(`${API_BASE}/profile`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ email: currentUser.email, ...clinicalProfile })
         })
-      } catch (err) {
-        console.error('Profile sync warning:', err)
+        const data = await res.json()
+        if (!res.ok) throw new Error(data.detail || 'Unable to save clinical profile.')
+      } catch (err: any) {
+        setErrorMsg(err.message || 'Unable to save clinical profile. Check the backend connection and try again.')
+        return
       }
     }
 
@@ -330,60 +330,6 @@ export default function App() {
     if (proteinInputRef.current) proteinInputRef.current.value = ''
     if (methylationInputRef.current) methylationInputRef.current.value = ''
     showToast('All omics files cleared', 'info')
-  }
-
-  // 1-Click Sample Test Injector
-  const injectSampleData = async (caseType: 'high_risk' | 'low_risk') => {
-    setIsSampleLoading(true)
-    setErrorMsg('')
-    try {
-      const modalities: Array<keyof UploadState> = ['cna_file', 'mrna_file', 'protein_file', 'methylation_file']
-      const modNames = ['cna', 'mrna', 'protein', 'methylation']
-
-      const fetchedUploads: Partial<UploadState> = {}
-
-      for (let i = 0; i < modalities.length; i++) {
-        const mod = modNames[i]
-        const key = modalities[i]
-        const res = await fetch(`${API_BASE}/sample-data/download/${mod}/${caseType}`)
-        if (!res.ok) throw new Error(`Could not fetch sample ${mod} data. Ensure backend is running.`)
-        const blob = await res.blob()
-        const file = new File([blob], `${mod}_${caseType}_sample.csv`, { type: 'text/csv' })
-        fetchedUploads[key] = file
-      }
-
-      setUploads(fetchedUploads as UploadState)
-
-      if (caseType === 'high_risk') {
-        setClinicalProfile({
-          age: '68',
-          gender: 'Male',
-          psa: '24.5',
-          stage: 'Locally advanced (T3b)',
-          gleason: 'Grade Group 4 (Gleason 8)',
-          familyHistory: 'Yes',
-          comorbidities: 'Hypertension, Diabetes',
-          previousTreatments: 'None'
-        })
-        showToast('Loaded High-Risk Aggressive TCGA Sample Profile', 'success')
-      } else {
-        setClinicalProfile({
-          age: '58',
-          gender: 'Male',
-          psa: '3.8',
-          stage: 'Localized (T1c/T2a)',
-          gleason: 'Grade Group 1 (Gleason 3+3)',
-          familyHistory: 'No',
-          comorbidities: 'None',
-          previousTreatments: 'None'
-        })
-        showToast('Loaded Low-Risk Indolent Sample Profile', 'success')
-      }
-    } catch (err: any) {
-      setErrorMsg(err.message || 'Failed to load sample dataset.')
-    } finally {
-      setIsSampleLoading(false)
-    }
   }
 
   // Multi-Omics Prediction
@@ -515,14 +461,6 @@ export default function App() {
           >
             <Microscope size={17} />
             <span>Diagnostic Assessment</span>
-          </button>
-
-          <button
-            className={`tab-btn ${activeTab === 'sandbox' ? 'tab-btn-active' : ''}`}
-            onClick={() => setActiveTab('sandbox')}
-          >
-            <Zap size={17} />
-            <span>1-Click Sandbox</span>
           </button>
 
           <button
@@ -821,28 +759,6 @@ export default function App() {
                       <p>Provide CNA, mRNA Transcriptome, RPPA Proteomics, and DNA Methylation datasets.</p>
                     </div>
                   </div>
-
-                  <div className="quick-fill-bar">
-                    <span className="quick-fill-label">Instant Test Profiles:</span>
-                    <button
-                      type="button"
-                      className="sample-pill-btn high-risk-btn"
-                      onClick={() => injectSampleData('high_risk')}
-                      disabled={isSampleLoading}
-                    >
-                      <Sparkles size={14} />
-                      <span>Load High-Risk Sample</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="sample-pill-btn low-risk-btn"
-                      onClick={() => injectSampleData('low_risk')}
-                      disabled={isSampleLoading}
-                    >
-                      <Sparkles size={14} />
-                      <span>Load Low-Risk Sample</span>
-                    </button>
-                  </div>
                 </div>
 
                 <div className="dropzone-grid">
@@ -993,7 +909,7 @@ export default function App() {
                     type="button"
                     className="primary-action-btn execute-btn"
                     onClick={runPrediction}
-                    disabled={isSubmitting || isSampleLoading}
+                    disabled={isSubmitting}
                   >
                     {isSubmitting ? (
                       <>
@@ -1108,27 +1024,6 @@ export default function App() {
                         </div>
                       </div>
                     </div>
-                  </div>
-
-                  {/* Right: Integrated NCCN Nomogram Card */}
-                  <div className="nomogram-hero-card">
-                    <div className="nomogram-header">
-                      <HeartPulse size={22} className="nomogram-icon" />
-                      <div>
-                        <h3>Integrated NCCN Risk Group</h3>
-                        <p>Genomic + PSA + Clinical Stage Fusion</p>
-                      </div>
-                    </div>
-
-                    <div className="nccn-group-display">
-                      <span className="nccn-group-badge">{result.clinical_nomogram.nccn_risk_group}</span>
-                      <div className="nomogram-score-box">
-                        <span className="score-num">{result.clinical_nomogram.composite_prognostic_score}</span>
-                        <span className="score-max">/ 100</span>
-                      </div>
-                    </div>
-
-                    <p className="prognosis-text">{result.clinical_nomogram.prognosis_summary}</p>
                   </div>
                 </div>
 
@@ -1250,89 +1145,7 @@ export default function App() {
         )}
 
         {/* ============================================================ */}
-        {/* TAB 2: 1-CLICK SANDBOX / DEMO */}
-        {/* ============================================================ */}
-        {activeTab === 'sandbox' && (
-          <div className="sandbox-container">
-            <div className="sandbox-hero">
-              <h2>Clinician Multi-Omics Sandbox</h2>
-              <p>Experience real-time AI stratification with pre-compiled patient multi-omics profiles.</p>
-            </div>
-
-            <div className="sandbox-grid">
-              {/* High Risk Profile Card */}
-              <div className="sandbox-card high-risk-card">
-                <div className="sandbox-card-top">
-                  <span className="sandbox-badge badge-high">Aggressive Cohort</span>
-                  <h3>Metastatic / High-Risk Profile</h3>
-                  <p>Derived from high-grade prostate adenocarcinoma with elevated AR signaling, PTEN deletion, and TP53 inactivation.</p>
-                </div>
-                <div className="sandbox-metrics">
-                  <div className="metric-item">
-                    <span>PSA</span>
-                    <strong>24.5 ng/mL</strong>
-                  </div>
-                  <div className="metric-item">
-                    <span>Gleason</span>
-                    <strong>Grade Group 4 (8)</strong>
-                  </div>
-                  <div className="metric-item">
-                    <span>Stage</span>
-                    <strong>T3b (Seminal Vesicle)</strong>
-                  </div>
-                </div>
-                <button
-                  className="primary-action-btn full-width-btn"
-                  onClick={async () => {
-                    setActiveTab('assessment')
-                    setStep('multiomics')
-                    await injectSampleData('high_risk')
-                  }}
-                >
-                  <Play size={16} />
-                  <span>Launch High-Risk Simulation</span>
-                </button>
-              </div>
-
-              {/* Low Risk Profile Card */}
-              <div className="sandbox-card low-risk-card">
-                <div className="sandbox-card-top">
-                  <span className="sandbox-badge badge-low">Indolent Cohort</span>
-                  <h3>Favorable / Low-Risk Profile</h3>
-                  <p>Derived from organ-confined localized prostate tumors suitable for active surveillance protocols.</p>
-                </div>
-                <div className="sandbox-metrics">
-                  <div className="metric-item">
-                    <span>PSA</span>
-                    <strong>3.8 ng/mL</strong>
-                  </div>
-                  <div className="metric-item">
-                    <span>Gleason</span>
-                    <strong>Grade Group 1 (6)</strong>
-                  </div>
-                  <div className="metric-item">
-                    <span>Stage</span>
-                    <strong>T1c (Localized)</strong>
-                  </div>
-                </div>
-                <button
-                  className="secondary-action-btn full-width-btn"
-                  onClick={async () => {
-                    setActiveTab('assessment')
-                    setStep('multiomics')
-                    await injectSampleData('low_risk')
-                  }}
-                >
-                  <Play size={16} />
-                  <span>Launch Low-Risk Simulation</span>
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* ============================================================ */}
-        {/* TAB 3: PATIENT REGISTRY & HISTORY */}
+        {/* TAB: PATIENT REGISTRY & HISTORY */}
         {/* ============================================================ */}
         {activeTab === 'registry' && (
           <div className="registry-container">
