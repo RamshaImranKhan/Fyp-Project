@@ -1,9 +1,10 @@
 import io
 import json
 import os
+import re
 import sqlite3
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import joblib
 import numpy as np
@@ -30,6 +31,16 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+STAFF_ROLES = {"researcher", "doctor"}
+
+
+def normalize_staff_role(role: Optional[str]) -> str:
+    value = (role or "").strip().lower()
+    if value == "doctor":
+        return "doctor"
+    return "researcher"
+
+
 # ==========================================
 # Dual Database Layer (MongoDB + SQLite Fallback)
 # ==========================================
@@ -51,7 +62,7 @@ class DatabaseManager:
                     email TEXT PRIMARY KEY,
                     fullName TEXT,
                     password TEXT,
-                    role TEXT DEFAULT 'patient',
+                    role TEXT DEFAULT 'researcher',
                     profile TEXT,
                     createdAt TEXT
                 )
@@ -69,8 +80,47 @@ class DatabaseManager:
                     modality_scores TEXT,
                     biomarkers TEXT,
                     recommendations TEXT,
-                    details TEXT
+                    details TEXT,
+                    patient_name TEXT
                 )
+            """)
+            cur.execute("PRAGMA table_info(diagnoses)")
+            diagnosis_columns = {row[1] for row in cur.fetchall()}
+            if "patient_name" not in diagnosis_columns:
+                cur.execute("ALTER TABLE diagnoses ADD COLUMN patient_name TEXT")
+            if "clinician_email" not in diagnosis_columns:
+                cur.execute("ALTER TABLE diagnoses ADD COLUMN clinician_email TEXT")
+            if "patient_age" not in diagnosis_columns:
+                cur.execute("ALTER TABLE diagnoses ADD COLUMN patient_age TEXT")
+            if "clinical_patient_id" not in diagnosis_columns:
+                cur.execute("ALTER TABLE diagnoses ADD COLUMN clinical_patient_id INTEGER")
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS clinical_patients (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    clinician_email TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    age TEXT,
+                    psa TEXT,
+                    gleason TEXT,
+                    created_at TEXT,
+                    updated_at TEXT
+                )
+            """)
+            cur.execute("""
+                UPDATE patients
+                SET role = 'researcher'
+                WHERE lower(COALESCE(role, '')) NOT IN ('researcher', 'doctor')
+            """)
+            cur.execute("""
+                UPDATE patients
+                SET fullName = 'Dr. Clinical Investigator (Demo)'
+                WHERE lower(email) = 'investigator.demo@hospital.org'
+                  AND lower(trim(COALESCE(fullName, ''))) IN ('', 'patient')
+            """)
+            cur.execute("""
+                UPDATE patients
+                SET fullName = CASE WHEN lower(COALESCE(role, '')) = 'doctor' THEN 'Doctor' ELSE 'Researcher' END
+                WHERE lower(trim(COALESCE(fullName, ''))) = 'patient'
             """)
             conn.commit()
             conn.close()
@@ -91,6 +141,18 @@ class DatabaseManager:
             self.mongo_client.admin.command("ping")
             self.db = self.mongo_client[database_name]
             self.use_mongo = True
+            self.db["patients"].update_many(
+                {"role": {"$nin": ["researcher", "doctor"]}},
+                {"$set": {"role": "researcher"}},
+            )
+            self.db["patients"].update_many(
+                {"email": "investigator.demo@hospital.org", "fullName": {"$in": ["", "Patient", "patient", None]}},
+                {"$set": {"fullName": "Dr. Clinical Investigator (Demo)", "name": "Dr. Clinical Investigator (Demo)", "role": "researcher"}},
+            )
+            self.db["patients"].update_many(
+                {"fullName": {"$in": ["Patient", "patient"]}},
+                {"$set": {"fullName": "Researcher", "name": "Researcher"}},
+            )
             print(f"[DB] Connected successfully to MongoDB database '{database_name}'.")
         except Exception as e:
             self.use_mongo = False
@@ -143,7 +205,7 @@ class DatabaseManager:
                 email,
                 patient_dict.get("fullName") or patient_dict.get("name", ""),
                 patient_dict.get("password", ""),
-                patient_dict.get("role", "patient"),
+                normalize_staff_role(patient_dict.get("role")),
                 json.dumps(patient_dict.get("profile", {})),
                 patient_dict.get("createdAt", datetime.now().isoformat())
             ))
@@ -176,7 +238,7 @@ class DatabaseManager:
                     patients.append({
                         "fullName": item.get("name") or item.get("fullName", ""),
                         "email": item.get("email"),
-                        "role": item.get("role", "patient"),
+                        "role": normalize_staff_role(item.get("role")),
                         "profile": item.get("profile", {}),
                         "createdAt": item.get("createdAt", "")
                     })
@@ -196,7 +258,7 @@ class DatabaseManager:
                 patients.append({
                     "fullName": p.get("fullName", ""),
                     "email": p.get("email"),
-                    "role": p.get("role", "patient"),
+                    "role": normalize_staff_role(p.get("role")),
                     "profile": json.loads(p["profile"]) if p.get("profile") else {},
                     "createdAt": p.get("createdAt", "")
                 })
@@ -214,10 +276,10 @@ class DatabaseManager:
             conn = sqlite3.connect(self.sqlite_path)
             cur = conn.cursor()
             cur.execute("""
-                INSERT INTO diagnoses (email, timestamp, risk_level, high_risk_probability, low_risk_probability, clinical_stage, psa, modality_scores, biomarkers, recommendations, details)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO diagnoses (email, timestamp, risk_level, high_risk_probability, low_risk_probability, clinical_stage, psa, modality_scores, biomarkers, recommendations, details, patient_name, clinician_email, patient_age, clinical_patient_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
-                diag_dict.get("email", ""),
+                diag_dict.get("clinician_email") or diag_dict.get("email", ""),
                 diag_dict.get("timestamp", datetime.now().isoformat()),
                 diag_dict.get("risk_level", ""),
                 float(diag_dict.get("high_risk_probability", 0.0)),
@@ -227,12 +289,85 @@ class DatabaseManager:
                 json.dumps(diag_dict.get("modality_scores", {})),
                 json.dumps(diag_dict.get("biomarkers", [])),
                 json.dumps(diag_dict.get("recommendations", [])),
-                json.dumps(diag_dict.get("details", {}))
+                json.dumps(diag_dict.get("details", {})),
+                diag_dict.get("patient_name", ""),
+                diag_dict.get("clinician_email") or diag_dict.get("email", ""),
+                str(diag_dict.get("patient_age", "")),
+                diag_dict.get("clinical_patient_id"),
             ))
             conn.commit()
             conn.close()
         except Exception as e:
             print(f"[DB] insert_diagnosis error: {e}")
+            raise
+
+    def upsert_clinical_patient(
+        self,
+        clinician_email: str,
+        name: str,
+        age: str,
+        psa: str,
+        gleason: str,
+    ) -> Dict[str, Any]:
+        clinician_email = clinician_email.strip().lower()
+        name = name.strip()
+        name_key = name.lower()
+        now = datetime.now().isoformat()
+        record = {
+            "clinician_email": clinician_email,
+            "name": name,
+            "name_key": name_key,
+            "age": str(age or ""),
+            "psa": str(psa or ""),
+            "gleason": gleason or "",
+            "updated_at": now,
+        }
+
+        if self.use_mongo:
+            try:
+                self.db["clinical_patients"].update_one(
+                    {"clinician_email": clinician_email, "name_key": name_key},
+                    {"$set": record, "$setOnInsert": {"created_at": now}},
+                    upsert=True,
+                )
+            except Exception as e:
+                print(f"[DB] MongoDB upsert_clinical_patient failed ({type(e).__name__}); writing to SQLite fallback.")
+
+        conn = sqlite3.connect(self.sqlite_path)
+        conn.row_factory = sqlite3.Row
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT id, created_at FROM clinical_patients WHERE clinician_email = ? AND lower(name) = ?",
+            (clinician_email, name_key),
+        )
+        existing = cur.fetchone()
+        if existing:
+            cur.execute(
+                """
+                UPDATE clinical_patients
+                SET name = ?, age = ?, psa = ?, gleason = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (name, record["age"], record["psa"], record["gleason"], now, existing["id"]),
+            )
+            patient_id = existing["id"]
+            created_at = existing["created_at"]
+        else:
+            cur.execute(
+                """
+                INSERT INTO clinical_patients (clinician_email, name, age, psa, gleason, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (clinician_email, name, record["age"], record["psa"], record["gleason"], now, now),
+            )
+            patient_id = cur.lastrowid
+            created_at = now
+        conn.commit()
+        conn.close()
+
+        record["id"] = patient_id
+        record["created_at"] = created_at
+        return record
 
     def get_patient_history(self, email: str) -> List[Dict[str, Any]]:
         email = email.strip().lower()
@@ -262,6 +397,147 @@ class DatabaseManager:
         except Exception as e:
             print(f"[DB] get_patient_history error: {e}")
         return history
+
+    @staticmethod
+    def _parse_json_field(value: Any, default: Any) -> Any:
+        if value is None:
+            return default
+        if isinstance(value, str):
+            try:
+                return json.loads(value) if value.strip() else default
+            except json.JSONDecodeError:
+                return default
+        return value
+
+    def _finding_summary(self, item: Dict[str, Any]) -> Dict[str, Any]:
+        recommendations = self._parse_json_field(item.get("recommendations"), [])
+        modality_scores = self._parse_json_field(item.get("modality_scores"), {})
+        biomarkers = self._parse_json_field(item.get("biomarkers"), [])
+        details = self._parse_json_field(item.get("details"), {})
+        if not isinstance(details, dict):
+            details = {}
+
+        patient_name = (item.get("patient_name") or "").strip() or "Unnamed patient"
+        owner = (item.get("clinician_email") or item.get("email") or "").strip().lower()
+        patient_age = str(item.get("patient_age") or details.get("patient_info", {}).get("age") or "")
+        return {
+            "id": item.get("id"),
+            "email": owner,
+            "clinician_email": owner,
+            "patient_name": patient_name,
+            "patient_age": patient_age,
+            "timestamp": item.get("timestamp"),
+            "risk_level": item.get("risk_level"),
+            "confidence_badge": details.get("confidence_badge", ""),
+            "high_risk_probability": item.get("high_risk_probability"),
+            "low_risk_probability": item.get("low_risk_probability"),
+            "clinical_stage": item.get("clinical_stage"),
+            "psa": item.get("psa"),
+            "modality_scores": modality_scores if isinstance(modality_scores, dict) else {},
+            "biomarkers": biomarkers if isinstance(biomarkers, list) else [],
+            "recommendations": recommendations if isinstance(recommendations, list) else [],
+            "clinical_nomogram": details.get("clinical_nomogram") or {},
+            "modalities_analyzed": details.get("modalities_analyzed") or [],
+            "patient_info": details.get("patient_info") or {},
+        }
+
+    def list_account_findings(self, clinician_email: str) -> List[Dict[str, Any]]:
+        clinician_email = clinician_email.strip().lower()
+        merged: Dict[str, Dict[str, Any]] = {}
+
+        def remember(item: Dict[str, Any]):
+            summary = self._finding_summary(item)
+            key = f"{summary.get('timestamp')}|{summary.get('patient_name')}|{summary.get('risk_level')}"
+            merged[key] = summary
+
+        if self.use_mongo:
+            try:
+                ci_email = {"$regex": f"^{re.escape(clinician_email)}$", "$options": "i"}
+                query = {"$or": [{"clinician_email": ci_email}, {"email": ci_email}]}
+                for item in self.db["diagnoses"].find(query).sort("timestamp", -1):
+                    if "_id" in item:
+                        item["id"] = str(item.pop("_id"))
+                    remember(item)
+            except Exception as e:
+                print(f"[DB] MongoDB list_account_findings failed ({type(e).__name__}); checking SQLite fallback.")
+        try:
+            conn = sqlite3.connect(self.sqlite_path)
+            conn.row_factory = sqlite3.Row
+            cur = conn.cursor()
+            cur.execute("PRAGMA table_info(diagnoses)")
+            columns = {row[1] for row in cur.fetchall()}
+            owner_expr = "lower(COALESCE(clinician_email, email))" if "clinician_email" in columns else "lower(email)"
+            name_expr = "patient_name" if "patient_name" in columns else "'' AS patient_name"
+            age_expr = "patient_age" if "patient_age" in columns else "'' AS patient_age"
+            clinician_expr = "clinician_email" if "clinician_email" in columns else "email AS clinician_email"
+            cur.execute(
+                f"""
+                SELECT id, email, {clinician_expr}, {name_expr}, {age_expr}, timestamp, risk_level,
+                       high_risk_probability, low_risk_probability, clinical_stage, psa,
+                       modality_scores, biomarkers, recommendations, details
+                FROM diagnoses
+                WHERE {owner_expr} = ?
+                ORDER BY timestamp DESC
+                """,
+                (clinician_email,)
+            )
+            rows = cur.fetchall()
+            conn.close()
+            for r in rows:
+                remember(dict(r))
+        except Exception as e:
+            print(f"[DB] list_account_findings error: {e}")
+        return sorted(merged.values(), key=lambda item: item.get("timestamp") or "", reverse=True)
+
+    def list_clinical_patients(self, clinician_email: Optional[str] = None) -> List[Dict[str, Any]]:
+        merged: Dict[str, Dict[str, Any]] = {}
+        email_filter = (clinician_email or "").strip().lower()
+
+        def remember(item: Dict[str, Any]):
+            owner = (item.get("clinician_email") or "").strip().lower()
+            name = (item.get("name") or "").strip()
+            if not name:
+                return
+            key = f"{owner}|{name.lower()}"
+            merged[key] = {
+                "id": item.get("id"),
+                "clinician_email": owner,
+                "name": name,
+                "age": str(item.get("age") or ""),
+                "psa": str(item.get("psa") or ""),
+                "gleason": item.get("gleason") or "",
+                "created_at": item.get("created_at", ""),
+                "updated_at": item.get("updated_at", ""),
+            }
+
+        if self.use_mongo:
+            try:
+                query = {"clinician_email": {"$regex": f"^{re.escape(email_filter)}$", "$options": "i"}} if email_filter else {}
+                for item in self.db["clinical_patients"].find(query).sort("updated_at", -1):
+                    if "_id" in item:
+                        item["id"] = str(item.pop("_id"))
+                    remember(item)
+            except Exception as e:
+                print(f"[DB] MongoDB list_clinical_patients failed ({type(e).__name__}); checking SQLite fallback.")
+        try:
+            conn = sqlite3.connect(self.sqlite_path)
+            conn.row_factory = sqlite3.Row
+            cur = conn.cursor()
+            if email_filter:
+                cur.execute(
+                    "SELECT * FROM clinical_patients WHERE lower(clinician_email) = ? ORDER BY updated_at DESC",
+                    (email_filter,),
+                )
+            else:
+                cur.execute("SELECT * FROM clinical_patients ORDER BY updated_at DESC")
+            rows = cur.fetchall()
+            conn.close()
+            for r in rows:
+                remember(dict(r))
+        except Exception as e:
+            print(f"[DB] list_clinical_patients error: {e}")
+
+        return sorted(merged.values(), key=lambda item: item.get("updated_at") or "", reverse=True)
 
 
 db_mgr = DatabaseManager()
@@ -296,7 +572,7 @@ class SignupRequest(BaseModel):
     fullName: str
     email: str
     password: str
-    role: Optional[str] = "patient"
+    role: Optional[str] = "researcher"
 
 class LoginRequest(BaseModel):
     email: str
@@ -305,13 +581,9 @@ class LoginRequest(BaseModel):
 class ProfileRequest(BaseModel):
     email: str
     age: str
-    gender: Optional[str] = "Male"
     psa: str
-    stage: str
-    gleason: Optional[str] = "Grade Group 2 (Gleason 3+4)"
-    familyHistory: Optional[str] = "No"
-    comorbidities: Optional[str] = "None"
-    previousTreatments: Optional[str] = "None"
+    gleason: str
+    patientName: Optional[str] = ""
 
 # ==========================================
 # Multi-Omics Processing Helper Functions
@@ -427,12 +699,28 @@ def extract_biomarker_insights(raw_dfs: Dict[str, pd.DataFrame]) -> List[Dict[st
     return detected
 
 
-def compute_clinical_nomogram(psa: float, stage: str, high_risk_prob: float) -> Dict[str, Any]:
+def gleason_contribution(gleason: str) -> Tuple[int, bool]:
+    text = (gleason or "").lower()
+    if "grade group 5" in text or "9-10" in text or "gleason 9" in text or "gleason 10" in text:
+        return 25, True
+    if "grade group 4" in text or "4+4" in text or "3+5" in text or "gleason 8" in text:
+        return 20, False
+    if "grade group 3" in text or "4+3" in text:
+        return 14, False
+    if "grade group 2" in text or "3+4" in text:
+        return 8, False
+    return 4, False
+
+
+def compute_clinical_nomogram(psa: float, gleason: str, age: str, high_risk_prob: float) -> Dict[str, Any]:
     """
-    Integrates Multi-Omics AI probability with Clinical Staging and PSA level (NCCN Guideline Fusion).
+    Integrates Multi-Omics AI probability with age, Gleason score, and PSA.
     """
-    stage_lower = (stage or "").lower()
     psa_val = float(psa or 0.0)
+    try:
+        age_val = float(age)
+    except (TypeError, ValueError):
+        age_val = 65.0
 
     # Base risk score from AI multiomics (0 - 100)
     composite_score = high_risk_prob * 0.6
@@ -447,17 +735,19 @@ def compute_clinical_nomogram(psa: float, stage: str, high_risk_prob: float) -> 
     else:
         composite_score += 2
 
-    # T-Stage contribution
-    if "meta" in stage_lower or "iv" in stage_lower:
-        composite_score += 25
-    elif "locally advanced" in stage_lower or "iii" in stage_lower or "t3" in stage_lower:
-        composite_score += 18
-    else:
+    gleason_points, very_high_gleason = gleason_contribution(gleason)
+    composite_score += gleason_points
+
+    if age_val >= 75:
         composite_score += 6
+    elif age_val >= 65:
+        composite_score += 3
+    else:
+        composite_score += 1
 
     composite_score = min(100.0, max(5.0, composite_score))
 
-    if composite_score >= 70 or "meta" in stage_lower:
+    if composite_score >= 70 or very_high_gleason:
         nccn_group = "Very High Risk / Metastatic"
         prognosis = "Aggressive progression potential. Systemic therapeutic intervention indicated."
         recs = [
@@ -531,7 +821,7 @@ async def signup(payload: SignupRequest):
         "name": payload.fullName.strip(),
         "email": email,
         "password": payload.password,
-        "role": payload.role or "patient",
+        "role": normalize_staff_role(payload.role),
         "profile": {},
         "createdAt": datetime.now().isoformat()
     }
@@ -561,14 +851,52 @@ async def login(payload: LoginRequest):
     if patient.get("password") != payload.password:
         raise HTTPException(status_code=401, detail="Invalid password.")
 
+    role = normalize_staff_role(patient.get("role"))
+    raw_name = (patient.get("fullName") or patient.get("name") or "").strip()
+    if not raw_name or raw_name.lower() == "patient":
+        raw_name = "Dr. Clinical Investigator (Demo)" if email == "investigator.demo@hospital.org" else ("Doctor" if role == "doctor" else "Researcher")
+
     return {
         "status": "success",
         "message": "Login successful",
         "user": {
-            "fullName": patient.get("fullName") or patient.get("name", "Patient"),
+            "fullName": raw_name,
             "email": email,
-            "role": patient.get("role", "patient"),
+            "role": role,
             "profile": patient.get("profile", {})
+        }
+    }
+
+
+@app.post("/demo-login")
+async def demo_login():
+    demo_email = "investigator.demo@hospital.org"
+    demo_name = "Dr. Clinical Investigator (Demo)"
+    existing = db_mgr.find_patient(demo_email)
+    if not existing:
+        db_mgr.insert_patient({
+            "fullName": demo_name,
+            "name": demo_name,
+            "email": demo_email,
+            "password": "",
+            "role": "researcher",
+            "profile": {},
+            "createdAt": datetime.now().isoformat(),
+        })
+        role = "researcher"
+    else:
+        role = normalize_staff_role(existing.get("role"))
+        existing_name = (existing.get("fullName") or existing.get("name") or "").strip()
+        if existing_name and existing_name.lower() != "patient":
+            demo_name = existing_name
+
+    return {
+        "status": "success",
+        "message": "Demo researcher session ready",
+        "user": {
+            "fullName": demo_name,
+            "email": demo_email,
+            "role": role,
         }
     }
 
@@ -579,25 +907,26 @@ async def save_profile(payload: ProfileRequest):
     if not email:
         raise HTTPException(status_code=400, detail="Email is required")
 
-    patient = db_mgr.find_patient(email)
-    if not patient:
-        # Create patient record if not present
-        db_mgr.insert_patient({
-            "fullName": "Patient",
-            "email": email,
-            "password": "default_password",
-            "profile": {}
-        })
+    account = db_mgr.find_patient(email)
+    if not account:
+        raise HTTPException(status_code=404, detail="Researcher or doctor account not found.")
+
+    patient_name = (payload.patientName or "").strip()
+    saved_patient = None
+    if patient_name:
+        saved_patient = db_mgr.upsert_clinical_patient(
+            email,
+            patient_name,
+            payload.age,
+            payload.psa,
+            payload.gleason,
+        )
 
     profile = {
+        "patientName": patient_name,
         "age": payload.age,
-        "gender": payload.gender or "Male",
         "psa": payload.psa,
-        "stage": payload.stage,
-        "gleason": payload.gleason or "Grade Group 2 (Gleason 3+4)",
-        "familyHistory": payload.familyHistory or "No",
-        "comorbidities": payload.comorbidities or "None",
-        "previousTreatments": payload.previousTreatments or "None",
+        "gleason": payload.gleason,
         "updatedAt": datetime.now().isoformat()
     }
 
@@ -606,7 +935,8 @@ async def save_profile(payload: ProfileRequest):
     return {
         "status": "success",
         "message": "Clinical profile saved successfully",
-        "profile": profile
+        "profile": profile,
+        "clinical_patient": saved_patient
     }
 
 
@@ -614,22 +944,45 @@ async def save_profile(payload: ProfileRequest):
 async def get_profile(email: str):
     patient = db_mgr.find_patient(email)
     if not patient:
-        raise HTTPException(status_code=404, detail="Patient not found")
+        raise HTTPException(status_code=404, detail="Researcher or doctor account not found")
     return {
         "status": "success",
         "fullName": patient.get("fullName") or patient.get("name", ""),
         "email": patient.get("email"),
+        "role": normalize_staff_role(patient.get("role")),
         "profile": patient.get("profile", {})
     }
 
 
 @app.get("/patients")
-async def list_patients():
-    patients = db_mgr.list_patients()
+async def list_patients(clinician_email: Optional[str] = None):
+    patients = db_mgr.list_clinical_patients(clinician_email)
     return {
         "status": "success",
         "count": len(patients),
         "patients": patients
+    }
+
+
+@app.get("/accounts/{email}/patients")
+async def account_patients(email: str):
+    patients = db_mgr.list_clinical_patients(email)
+    return {
+        "status": "success",
+        "email": email.strip().lower(),
+        "count": len(patients),
+        "patients": patients
+    }
+
+
+@app.get("/accounts/{email}/findings")
+async def account_findings(email: str):
+    findings = db_mgr.list_account_findings(email)
+    return {
+        "status": "success",
+        "email": email.strip().lower(),
+        "count": len(findings),
+        "findings": findings
     }
 
 
@@ -651,8 +1004,9 @@ async def predict_multiomics(
     protein_file: UploadFile = File(...),
     methylation_file: UploadFile = File(...),
     email: Optional[str] = Form(None),
+    patient_name: Optional[str] = Form(None),
     psa: Optional[str] = Form(None),
-    stage: Optional[str] = Form(None),
+    gleason: Optional[str] = Form(None),
     age: Optional[str] = Form(None)
 ):
     if model is None:
@@ -672,7 +1026,8 @@ async def predict_multiomics(
     try:
         for omic_key, uploaded_file in files_map.items():
             contents = await uploaded_file.read()
-            sep = "\t" if (uploaded_file.filename.endswith(".tsv") or uploaded_file.filename.endswith(".txt")) else ","
+            filename_lower = (uploaded_file.filename or "").lower()
+            sep = "\t" if (filename_lower.endswith(".tsv") or filename_lower.endswith(".txt")) else ","
             
             try:
                 df = pd.read_csv(io.BytesIO(contents), sep=sep)
@@ -730,8 +1085,10 @@ async def predict_multiomics(
 
         # Clinical nomogram fusion
         user_psa = float(psa) if psa and psa.replace('.', '', 1).isdigit() else 8.5
-        user_stage = stage or "Localized"
-        clinical_nomogram = compute_clinical_nomogram(user_psa, user_stage, high_risk_prob * 100.0)
+        user_gleason = gleason or "Grade Group 2 (Gleason 3+4)"
+        user_age = age or "65"
+        user_name = (patient_name or "").strip()
+        clinical_nomogram = compute_clinical_nomogram(user_psa, user_gleason, user_age, high_risk_prob * 100.0)
 
         response_data = {
             "status": "success",
@@ -750,28 +1107,53 @@ async def predict_multiomics(
             "biomarkers": biomarker_insights,
             "clinical_nomogram": clinical_nomogram,
             "patient_info": {
+                "name": user_name,
                 "email": email or "anonymous",
                 "psa": user_psa,
-                "stage": user_stage,
-                "age": age or "N/A"
+                "gleason": user_gleason,
+                "age": user_age
             }
         }
 
-        # Save to diagnosis history if patient email provided
-        if email:
-            db_mgr.insert_diagnosis({
-                "email": email,
+        # Each run is a separate patient case owned by the signed-in researcher or doctor.
+        account_email = (email or "").strip().lower()
+        effective_name = user_name or "Unnamed patient"
+        if account_email:
+            clinical_patient = (
+                db_mgr.upsert_clinical_patient(
+                    account_email,
+                    effective_name,
+                    user_age,
+                    str(user_psa),
+                    user_gleason,
+                )
+                if user_name
+                else {}
+            )
+            diag_record = {
+                "email": account_email,
+                "clinician_email": account_email,
+                "clinical_patient_id": clinical_patient.get("id"),
+                "patient_name": clinical_patient.get("name") or effective_name,
+                "patient_age": user_age,
                 "timestamp": response_data["timestamp"],
                 "risk_level": risk_class,
                 "high_risk_probability": response_data["high_risk_probability"],
                 "low_risk_probability": response_data["low_risk_probability"],
-                "clinical_stage": user_stage,
+                "clinical_stage": user_gleason,
                 "psa": user_psa,
                 "modality_scores": response_data["modality_scores"],
                 "biomarkers": biomarker_insights,
                 "recommendations": clinical_nomogram["clinical_recommendations"],
-                "details": response_data
-            })
+                "details": response_data,
+            }
+            db_mgr.insert_diagnosis(diag_record)
+            response_data["saved_patient"] = {
+                "id": clinical_patient.get("id"),
+                "name": clinical_patient.get("name") or effective_name,
+                "clinician_email": account_email,
+            }
+            response_data["saved_finding"] = db_mgr._finding_summary(diag_record)
 
         return response_data
 

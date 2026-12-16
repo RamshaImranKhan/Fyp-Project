@@ -1,58 +1,53 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react'
+import React, { useState, useEffect, useRef } from 'react'
 import {
   Activity,
   AlertCircle,
   AlertTriangle,
+  ArrowLeft,
   ArrowRight,
   BarChart3,
   CheckCircle2,
-  Clock,
   Dna,
   Download,
   FileCheck,
-  FileSpreadsheet,
   FileText,
   FlaskConical,
   Info,
   Layers,
+  Clock,
   Lock,
   LogOut,
   Microscope,
+  Search,
+  Users,
   Play,
   Printer,
   RefreshCw,
-  Search,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
-  Stethoscope,
   UploadCloud,
-  User,
-  UserCheck,
-  Users
+  User
 } from 'lucide-react'
 import './App.css'
 
 // Types
-type Tab = 'assessment' | 'registry' | 'explorer'
+type Tab = 'assessment' | 'cases' | 'explorer'
 type AuthMode = 'login' | 'signup'
-type WizardStep = 'auth' | 'clinical' | 'multiomics' | 'results'
+type StaffRole = 'researcher' | 'doctor'
+type WizardStep = 'auth' | 'clinical' | 'results'
 
 interface UserAccount {
   fullName: string
   email: string
-  role?: string
+  role?: StaffRole | string
 }
 
 interface ClinicalProfile {
+  patientName: string
   age: string
-  gender: string
   psa: string
-  stage: string
   gleason: string
-  familyHistory: string
-  comorbidities: string
-  previousTreatments: string
 }
 
 interface UploadState {
@@ -78,6 +73,36 @@ interface ClinicalNomogram {
   clinical_recommendations: string[]
 }
 
+interface SavedFinding {
+  id: number | string
+  patient_name: string
+  patient_age: string
+  timestamp: string
+  risk_level: string
+  confidence_badge?: string
+  high_risk_probability: number
+  low_risk_probability: number
+  clinical_stage: string
+  psa: number
+  modality_scores?: {
+    cna?: number
+    mrna?: number
+    protein?: number
+    methylation?: number
+  }
+  biomarkers?: BiomarkerInsight[]
+  recommendations: string[]
+  clinical_nomogram?: Partial<ClinicalNomogram>
+  modalities_analyzed?: string[]
+  patient_info?: {
+    name?: string
+    email?: string
+    psa?: number
+    gleason?: string
+    age?: string
+  }
+}
+
 interface RiskResult {
   status: string
   timestamp: string
@@ -95,52 +120,51 @@ interface RiskResult {
   biomarkers: BiomarkerInsight[]
   clinical_nomogram: ClinicalNomogram
   patient_info: {
+    name?: string
     email: string
     psa: number
-    stage: string
+    gleason: string
     age: string
   }
-}
-
-interface PatientRecord {
-  fullName: string
-  email: string
-  role: string
-  profile: Partial<ClinicalProfile>
-  createdAt: string
-}
-
-interface DiagnosisHistoryItem {
-  id?: number
-  email: string
-  timestamp: string
-  risk_level: string
-  high_risk_probability: number
-  low_risk_probability: number
-  clinical_stage: string
-  psa: number
-  modality_scores: {
-    cna: number
-    mrna: number
-    protein: number
-    methylation: number
+  saved_patient?: {
+    id?: number | string
+    name: string
+    clinician_email: string
   }
-  biomarkers: BiomarkerInsight[]
-  recommendations: string[]
-  details?: any
+  saved_finding?: SavedFinding
 }
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000').replace(/\/+$/, '')
+const USER_STORAGE_KEY = 'prostaomic_staff_user'
+
+function loadStoredUser(): UserAccount | null {
+  try {
+    const raw = localStorage.getItem(USER_STORAGE_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw)
+    if (!parsed?.email) return null
+    const role: StaffRole = String(parsed.role || '').toLowerCase() === 'doctor' ? 'doctor' : 'researcher'
+    const fullName =
+      parsed.fullName && String(parsed.fullName).trim().toLowerCase() !== 'patient'
+        ? String(parsed.fullName)
+        : role === 'doctor'
+          ? 'Doctor'
+          : 'Researcher'
+    return {
+      fullName,
+      email: String(parsed.email).trim().toLowerCase(),
+      role
+    }
+  } catch {
+    return null
+  }
+}
 
 const initialProfile: ClinicalProfile = {
+  patientName: '',
   age: '65',
-  gender: 'Male',
   psa: '14.2',
-  stage: 'Locally advanced (T3a)',
-  gleason: 'Grade Group 3 (Gleason 4+3)',
-  familyHistory: 'Yes',
-  comorbidities: 'Hypertension',
-  previousTreatments: 'None'
+  gleason: 'Grade Group 3 (Gleason 4+3 = 7)'
 }
 
 const initialUploads: UploadState = {
@@ -151,28 +175,30 @@ const initialUploads: UploadState = {
 }
 
 export default function App() {
+  const [initialStoredUser] = useState<UserAccount | null>(() => loadStoredUser())
+
   // Navigation & Workflow
   const [activeTab, setActiveTab] = useState<Tab>('assessment')
-  const [step, setStep] = useState<WizardStep>('auth')
+  const [step, setStep] = useState<WizardStep>(initialStoredUser ? 'clinical' : 'auth')
   const [authMode, setAuthMode] = useState<AuthMode>('login')
 
   // Auth & Profile
-  const [currentUser, setCurrentUser] = useState<UserAccount | null>(null)
+  const [currentUser, setCurrentUser] = useState<UserAccount | null>(initialStoredUser)
   const [authEmail, setAuthEmail] = useState('')
   const [authPassword, setAuthPassword] = useState('')
   const [authFullName, setAuthFullName] = useState('')
+  const [authRole, setAuthRole] = useState<StaffRole>('researcher')
   const [clinicalProfile, setClinicalProfile] = useState<ClinicalProfile>(initialProfile)
 
   // Uploads & Prediction
   const [uploads, setUploads] = useState<UploadState>(initialUploads)
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [result, setResult] = useState<RiskResult | null>(null)
-
-  // Patient Registry & History
-  const [patients, setPatients] = useState<PatientRecord[]>([])
-  const [historyList, setHistoryList] = useState<DiagnosisHistoryItem[]>([])
-  const [selectedPatientHistory, setSelectedPatientHistory] = useState<string | null>(null)
-  const [searchQuery, setSearchQuery] = useState('')
+  const [findings, setFindings] = useState<SavedFinding[]>([])
+  const [findingsLoading, setFindingsLoading] = useState(false)
+  const [caseQuery, setCaseQuery] = useState('')
+  const [selectedPatientName, setSelectedPatientName] = useState<string | null>(null)
+  const [patientFindingsOpen, setPatientFindingsOpen] = useState(false)
 
   // System & Feedback
   const [backendHealth, setBackendHealth] = useState<{ online: boolean; database?: string; features?: number }>({ online: false })
@@ -183,6 +209,25 @@ export default function App() {
   const mrnaInputRef = useRef<HTMLInputElement>(null)
   const proteinInputRef = useRef<HTMLInputElement>(null)
   const methylationInputRef = useRef<HTMLInputElement>(null)
+  const historyPanelRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    try {
+      if (currentUser?.email) {
+        localStorage.setItem(USER_STORAGE_KEY, JSON.stringify(currentUser))
+      } else {
+        localStorage.removeItem(USER_STORAGE_KEY)
+      }
+    } catch {
+      // ignore storage quota / privacy errors
+    }
+  }, [currentUser])
+
+  useEffect(() => {
+    if (activeTab === 'cases' && currentUser?.email) {
+      loadFindings(currentUser.email)
+    }
+  }, [activeTab, currentUser?.email])
 
   // Check health on mount
   useEffect(() => {
@@ -190,13 +235,6 @@ export default function App() {
     const interval = setInterval(checkHealth, 15000)
     return () => clearInterval(interval)
   }, [])
-
-  // Auto load patients when registry tab opens
-  useEffect(() => {
-    if (activeTab === 'registry') {
-      fetchPatients()
-    }
-  }, [activeTab])
 
   // Clear toast after 4s
   useEffect(() => {
@@ -208,6 +246,102 @@ export default function App() {
 
   const showToast = (message: string, type: 'success' | 'error' | 'info' = 'info') => {
     setToast({ message, type })
+  }
+
+  const loadFindings = async (email: string) => {
+    setFindingsLoading(true)
+    try {
+      const res = await fetch(`${API_BASE}/accounts/${encodeURIComponent(email)}/findings`)
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.detail || 'Unable to load saved findings.')
+      const rows: SavedFinding[] = data.findings || []
+      setFindings(rows)
+      setSelectedPatientName((current) => {
+        if (current && rows.some((row) => (row.patient_name || '').toLowerCase() === current.toLowerCase())) {
+          return current
+        }
+        return rows[0]?.patient_name || null
+      })
+    } catch (err: any) {
+      showToast(err.message || 'Unable to load saved findings.', 'error')
+    } finally {
+      setFindingsLoading(false)
+    }
+  }
+
+  const handleSelectPatient = (name: string) => {
+    setSelectedPatientName(name)
+    setPatientFindingsOpen(true)
+    setTimeout(() => {
+      historyPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    }, 40)
+  }
+
+  const openFindingInReport = (finding: SavedFinding) => {
+    const patientName = finding.patient_name || 'Unnamed patient'
+    const age = finding.patient_age || finding.patient_info?.age || 'N/A'
+    const psa = Number(finding.psa ?? finding.patient_info?.psa ?? 0)
+    const gleason = finding.clinical_stage || finding.patient_info?.gleason || 'N/A'
+
+    setClinicalProfile({
+      patientName,
+      age: String(age),
+      psa: String(psa),
+      gleason
+    })
+    setResult({
+      status: 'success',
+      timestamp: finding.timestamp,
+      risk_level: finding.risk_level,
+      confidence_badge:
+        finding.confidence_badge ||
+        (finding.risk_level === 'High Risk'
+          ? 'Critical Risk Profile'
+          : finding.risk_level === 'Intermediate Risk'
+            ? 'Moderate Progression Potential'
+            : 'Indolent / Favorable Profile'),
+      high_risk_probability: Number(finding.high_risk_probability || 0),
+      low_risk_probability: Number(finding.low_risk_probability || 0),
+      modalities_analyzed:
+        finding.modalities_analyzed && finding.modalities_analyzed.length > 0
+          ? finding.modalities_analyzed
+          : ['CNA (Copy Number)', 'mRNA (Transcriptomics)', 'Protein (RPPA Markers)', 'DNA Methylation (Epigenetics)'],
+      modality_scores: {
+        cna: Number(finding.modality_scores?.cna ?? 0),
+        mrna: Number(finding.modality_scores?.mrna ?? 0),
+        protein: Number(finding.modality_scores?.protein ?? 0),
+        methylation: Number(finding.modality_scores?.methylation ?? 0)
+      },
+      biomarkers: finding.biomarkers || [],
+      clinical_nomogram: {
+        nccn_risk_group: finding.clinical_nomogram?.nccn_risk_group || finding.risk_level,
+        composite_prognostic_score: Number(finding.clinical_nomogram?.composite_prognostic_score ?? 0),
+        prognosis_summary: finding.clinical_nomogram?.prognosis_summary || '',
+        clinical_recommendations: finding.recommendations || []
+      },
+      patient_info: {
+        name: patientName,
+        email: currentUser?.email || '',
+        psa,
+        gleason,
+        age: String(age)
+      }
+    })
+    setActiveTab('assessment')
+    setStep('results')
+  }
+
+  const startAnotherPatient = () => {
+    setClinicalProfile(initialProfile)
+    setUploads(initialUploads)
+    setResult(null)
+    setErrorMsg('')
+    if (cnaInputRef.current) cnaInputRef.current.value = ''
+    if (mrnaInputRef.current) mrnaInputRef.current.value = ''
+    if (proteinInputRef.current) proteinInputRef.current.value = ''
+    if (methylationInputRef.current) methylationInputRef.current.value = ''
+    setActiveTab('assessment')
+    setStep('clinical')
   }
 
   const checkHealth = async () => {
@@ -243,7 +377,7 @@ export default function App() {
         const res = await fetch(`${API_BASE}/signup`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ fullName: authFullName, email: authEmail, password: authPassword, role: 'clinician' })
+          body: JSON.stringify({ fullName: authFullName, email: authEmail, password: authPassword, role: authRole })
         })
         const data = await res.json()
         if (!res.ok) throw new Error(data.detail || 'Registration failed.')
@@ -259,9 +393,6 @@ export default function App() {
         const data = await res.json()
         if (!res.ok) throw new Error(data.detail || 'Invalid login credentials.')
         setCurrentUser(data.user)
-        if (data.user.profile && Object.keys(data.user.profile).length > 0) {
-          setClinicalProfile((prev) => ({ ...prev, ...data.user.profile }))
-        }
         showToast(`Welcome back, ${data.user.fullName}!`, 'success')
         setStep('clinical')
       }
@@ -270,14 +401,27 @@ export default function App() {
     }
   }
 
-  const handleGuestAccess = () => {
+  const handleGuestAccess = async () => {
+    setErrorMsg('')
+    try {
+      const res = await fetch(`${API_BASE}/demo-login`, { method: 'POST' })
+      if (res.ok) {
+        const data = await res.json()
+        setCurrentUser(data.user)
+        showToast(`Signed in as ${data.user.fullName}`, 'info')
+        setStep('clinical')
+        return
+      }
+    } catch {
+      // Fallback if backend is starting up
+    }
     const guestUser: UserAccount = {
       fullName: 'Dr. Clinical Investigator (Demo)',
       email: 'investigator.demo@hospital.org',
-      role: 'clinician'
+      role: 'researcher'
     }
     setCurrentUser(guestUser)
-    showToast('Signed in as Clinical Demo User', 'info')
+    showToast('Signed in as Clinical Demo Researcher', 'info')
     setStep('clinical')
   }
 
@@ -286,36 +430,11 @@ export default function App() {
     setAuthPassword('')
     setStep('auth')
     setResult(null)
+    setFindings([])
+    setSelectedPatientName(null)
+    setPatientFindingsOpen(false)
     setUploads(initialUploads)
     showToast('Logged out successfully', 'info')
-  }
-
-  // Clinical Profile
-  const handleProfileSubmit = async (e: React.FormEvent) => {
-    e.preventDefault()
-    setErrorMsg('')
-    if (!clinicalProfile.age || !clinicalProfile.psa) {
-      setErrorMsg('Age and PSA level are required clinical biomarkers.')
-      return
-    }
-
-    if (currentUser?.email) {
-      try {
-        const res = await fetch(`${API_BASE}/profile`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ email: currentUser.email, ...clinicalProfile })
-        })
-        const data = await res.json()
-        if (!res.ok) throw new Error(data.detail || 'Unable to save clinical profile.')
-      } catch (err: any) {
-        setErrorMsg(err.message || 'Unable to save clinical profile. Check the backend connection and try again.')
-        return
-      }
-    }
-
-    setStep('multiomics')
-    showToast('Clinical vitals recorded. Please upload multi-omics data.', 'success')
   }
 
   // File Upload Handlers
@@ -336,6 +455,17 @@ export default function App() {
   const runPrediction = async () => {
     const { cna_file, mrna_file, protein_file, methylation_file } = uploads
 
+    if (!currentUser?.email) {
+      setErrorMsg('Sign in with a researcher or doctor account before assessing a patient.')
+      setStep('auth')
+      return
+    }
+
+    if (!clinicalProfile.patientName.trim() || !clinicalProfile.age || !clinicalProfile.psa || !clinicalProfile.gleason) {
+      setErrorMsg('Patient name, age, PSA, and Gleason score are required.')
+      return
+    }
+
     if (!cna_file || !mrna_file || !protein_file || !methylation_file) {
       setErrorMsg('All 4 omics modalities (CNA, mRNA, Protein, DNA Methylation) are required for full stratification.')
       return
@@ -352,9 +482,10 @@ export default function App() {
       formData.append('methylation_file', methylation_file)
 
       if (currentUser?.email) formData.append('email', currentUser.email)
-      formData.append('psa', clinicalProfile.psa || '8.5')
-      formData.append('stage', clinicalProfile.stage || 'Localized')
-      formData.append('age', clinicalProfile.age || '65')
+      formData.append('patient_name', clinicalProfile.patientName.trim())
+      formData.append('psa', clinicalProfile.psa)
+      formData.append('gleason', clinicalProfile.gleason)
+      formData.append('age', clinicalProfile.age)
 
       const res = await fetch(`${API_BASE}/predict-multiomics`, {
         method: 'POST',
@@ -364,51 +495,30 @@ export default function App() {
       const data = await res.json()
       if (!res.ok) throw new Error(data.detail || 'Prediction failed. Check file formatting.')
 
+      const savedName = data.saved_patient?.name || clinicalProfile.patientName.trim()
       setResult(data)
       setStep('results')
-      showToast(`Prediction complete: ${data.risk_level}`, 'success')
+      setSelectedPatientName(savedName)
+      if (data.saved_finding) {
+        setFindings((prev) => {
+          const next = [data.saved_finding as SavedFinding, ...prev]
+          const seen = new Set<string>()
+          return next.filter((item) => {
+            const key = `${item.timestamp}|${item.patient_name}|${item.risk_level}`
+            if (seen.has(key)) return false
+            seen.add(key)
+            return true
+          })
+        })
+      }
+      showToast(`${savedName} saved to Patient Cases: ${data.risk_level}`, 'success')
+      await loadFindings(currentUser.email)
     } catch (err: any) {
       setErrorMsg(err.message || 'Unable to connect to AI server.')
     } finally {
       setIsSubmitting(false)
     }
   }
-
-  // Fetch Patient Registry
-  const fetchPatients = async () => {
-    try {
-      const res = await fetch(`${API_BASE}/patients`)
-      if (res.ok) {
-        const data = await res.json()
-        setPatients(data.patients || [])
-      }
-    } catch (err) {
-      console.error('Failed to load patients:', err)
-    }
-  }
-
-  // Fetch Patient History
-  const fetchPatientHistory = async (email: string) => {
-    setSelectedPatientHistory(email)
-    try {
-      const res = await fetch(`${API_BASE}/patients/${encodeURIComponent(email)}/history`)
-      if (res.ok) {
-        const data = await res.json()
-        setHistoryList(data.history || [])
-      }
-    } catch (err) {
-      console.error('Failed to load history:', err)
-    }
-  }
-
-  // Filtered Patients List
-  const filteredPatients = useMemo(() => {
-    if (!searchQuery.trim()) return patients
-    const q = searchQuery.toLowerCase()
-    return patients.filter(
-      (p) => p.fullName?.toLowerCase().includes(q) || p.email?.toLowerCase().includes(q)
-    )
-  }, [patients, searchQuery])
 
   // Printable Report
   const handlePrint = () => {
@@ -422,10 +532,36 @@ export default function App() {
     const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
     a.href = url
-    a.download = `prostate_multiomics_report_${result.patient_info?.email || 'patient'}.json`
+    const fileSlug = (result.patient_info?.name || 'patient').trim().toLowerCase().replace(/[^a-z0-9]+/g, '_')
+    a.download = `prostate_multiomics_report_${fileSlug || 'patient'}.json`
     a.click()
     URL.revokeObjectURL(url)
   }
+
+  const caseQueryText = caseQuery.trim().toLowerCase()
+  const visibleFindings = findings.filter((item) => {
+    const name = (item.patient_name || 'Unnamed patient').toLowerCase()
+    return !caseQueryText || name.includes(caseQueryText)
+  })
+  const patientGroups = Array.from(
+    visibleFindings.reduce((groups, item) => {
+      const displayName = (item.patient_name || 'Unnamed patient').trim() || 'Unnamed patient'
+      const normalizedKey = displayName.toLowerCase()
+      const existing = groups.get(normalizedKey)
+      if (existing) {
+        existing.items.push(item)
+      } else {
+        groups.set(normalizedKey, { name: displayName, items: [item] })
+      }
+      return groups
+    }, new Map<string, { name: string; items: SavedFinding[] }>()).values()
+  ).map((entry): [string, SavedFinding[]] => [entry.name, entry.items])
+  const selectedGroup =
+    patientGroups.find(([name]) => name.toLowerCase() === (selectedPatientName || '').toLowerCase()) || patientGroups[0]
+  const selectedName = selectedGroup?.[0] || null
+  const selectedFindings = selectedGroup?.[1] || []
+  const riskTagClass = (level: string) =>
+    level === 'High Risk' ? 'tag-high' : level === 'Intermediate Risk' ? 'tag-mid' : 'tag-low'
 
   return (
     <div className="app-layout">
@@ -464,11 +600,11 @@ export default function App() {
           </button>
 
           <button
-            className={`tab-btn ${activeTab === 'registry' ? 'tab-btn-active' : ''}`}
-            onClick={() => setActiveTab('registry')}
+            className={`tab-btn ${activeTab === 'cases' ? 'tab-btn-active' : ''}`}
+            onClick={() => setActiveTab('cases')}
           >
             <Users size={17} />
-            <span>Patient Registry</span>
+            <span>Patient Cases</span>
           </button>
 
           <button
@@ -490,7 +626,7 @@ export default function App() {
             <div className="user-badge-wrap">
               <div className="user-info-pill">
                 <User size={15} />
-                <span>{currentUser.fullName}</span>
+                <span>{currentUser.role === 'doctor' ? 'Doctor' : 'Researcher'} · {currentUser.fullName}</span>
               </div>
               <button className="icon-action-btn" title="Sign Out" onClick={handleLogout}>
                 <LogOut size={16} />
@@ -518,28 +654,20 @@ export default function App() {
                 <div className="step-circle">{step !== 'auth' ? <CheckCircle2 size={16} /> : '1'}</div>
                 <div className="step-label">
                   <strong>Identification</strong>
-                  <small>Patient & Access</small>
+                  <small>Researcher or Doctor</small>
                 </div>
               </div>
               <div className="stepper-connector" />
-              <div className={`stepper-step ${step === 'clinical' ? 'active' : ''} ${step === 'multiomics' || step === 'results' ? 'completed' : ''}`}>
-                <div className="step-circle">{step === 'multiomics' || step === 'results' ? <CheckCircle2 size={16} /> : '2'}</div>
+              <div className={`stepper-step ${step === 'clinical' ? 'active' : ''} ${step === 'results' ? 'completed' : ''}`}>
+                <div className="step-circle">{step === 'results' ? <CheckCircle2 size={16} /> : '2'}</div>
                 <div className="step-label">
-                  <strong>Clinical Vitals</strong>
-                  <small>PSA & Staging</small>
-                </div>
-              </div>
-              <div className="stepper-connector" />
-              <div className={`stepper-step ${step === 'multiomics' ? 'active' : ''} ${step === 'results' ? 'completed' : ''}`}>
-                <div className="step-circle">{step === 'results' ? <CheckCircle2 size={16} /> : '3'}</div>
-                <div className="step-label">
-                  <strong>Multi-Omics</strong>
-                  <small>4-Modality Matrix</small>
+                  <strong>Clinical Data & Uploads</strong>
+                  <small>Age, Gleason, PSA, Files</small>
                 </div>
               </div>
               <div className="stepper-connector" />
               <div className={`stepper-step ${step === 'results' ? 'active' : ''}`}>
-                <div className="step-circle">4</div>
+                <div className="step-circle">3</div>
                 <div className="step-label">
                   <strong>Diagnostic Intelligence</strong>
                   <small>Stratification & Nomogram</small>
@@ -562,8 +690,8 @@ export default function App() {
                     <ShieldCheck size={24} />
                   </div>
                   <div>
-                    <h3>{authMode === 'login' ? 'Clinician & Patient Access' : 'Create Clinical Account'}</h3>
-                    <p>Authenticate to access multi-omics diagnostic workflows and save clinical records.</p>
+                    <h3>{authMode === 'login' ? 'Researcher & Doctor Access' : 'Create Researcher or Doctor Account'}</h3>
+                    <p>Sign in as a researcher or doctor. Patient names are saved with each omics assessment, not as login accounts.</p>
                   </div>
                 </div>
 
@@ -586,23 +714,32 @@ export default function App() {
 
                 <form onSubmit={handleAuth} className="form-stack">
                   {authMode === 'signup' && (
-                    <div className="input-group">
-                      <label>Full Name & Title</label>
-                      <input
-                        type="text"
-                        placeholder="Dr. Alexander Vance, MD"
-                        value={authFullName}
-                        onChange={(e) => setAuthFullName(e.target.value)}
-                        required
-                      />
-                    </div>
+                    <>
+                      <div className="input-group">
+                        <label>Full Name & Title</label>
+                        <input
+                          type="text"
+                          placeholder="Enter full name & title"
+                          value={authFullName}
+                          onChange={(e) => setAuthFullName(e.target.value)}
+                          required
+                        />
+                      </div>
+                      <div className="input-group">
+                        <label>Account Type</label>
+                        <select value={authRole} onChange={(e) => setAuthRole(e.target.value as StaffRole)}>
+                          <option value="researcher">Researcher</option>
+                          <option value="doctor">Doctor</option>
+                        </select>
+                      </div>
+                    </>
                   )}
 
                   <div className="input-group">
                     <label>Email Address</label>
                     <input
                       type="email"
-                      placeholder="oncologist@precisionhealth.org"
+                      placeholder="Enter email address"
                       value={authEmail}
                       onChange={(e) => setAuthEmail(e.target.value)}
                       required
@@ -634,20 +771,33 @@ export default function App() {
               </div>
             )}
 
-            {/* STEP 2: CLINICAL VITALS */}
+            {/* STEP 2: CLINICAL FACTORS + FILE UPLOADS */}
             {step === 'clinical' && (
               <div className="panel-surface">
-                <div className="panel-title-bar">
-                  <div className="panel-icon-wrap">
-                    <Stethoscope size={24} />
-                  </div>
-                  <div>
-                    <h3>Clinical Parameters & Patient Nomogram Factors</h3>
-                    <p>Standardized clinical markers to fuse with multi-omics genomic predictions.</p>
+                <div className="panel-title-bar split-title-bar">
+                  <div className="panel-title-left">
+                    <div className="panel-icon-wrap icon-pulse">
+                      <Dna size={24} />
+                    </div>
+                    <div>
+                      <h3>Clinical Factors & Data Files</h3>
+                      <p>Enter this patient&apos;s name, age, Gleason score, and PSA, then upload the four multi-omics files. Each run is saved under your account.</p>
+                    </div>
                   </div>
                 </div>
 
-                <form onSubmit={handleProfileSubmit} className="form-grid-2col">
+                <div className="clinical-factors-grid">
+                  <div className="input-group full-width-field">
+                    <label>Patient Name</label>
+                    <input
+                      type="text"
+                      placeholder="Enter patient name"
+                      value={clinicalProfile.patientName}
+                      onChange={(e) => setClinicalProfile({ ...clinicalProfile, patientName: e.target.value })}
+                      required
+                    />
+                  </div>
+
                   <div className="input-group">
                     <label>Patient Age (Years)</label>
                     <input
@@ -660,45 +810,7 @@ export default function App() {
                   </div>
 
                   <div className="input-group">
-                    <label>Biological Gender</label>
-                    <select
-                      value={clinicalProfile.gender}
-                      onChange={(e) => setClinicalProfile({ ...clinicalProfile, gender: e.target.value })}
-                    >
-                      <option>Male</option>
-                      <option>Other</option>
-                    </select>
-                  </div>
-
-                  <div className="input-group">
-                    <label>Total Serum PSA (ng/mL)</label>
-                    <input
-                      type="number"
-                      step="0.1"
-                      placeholder="14.2"
-                      value={clinicalProfile.psa}
-                      onChange={(e) => setClinicalProfile({ ...clinicalProfile, psa: e.target.value })}
-                      required
-                    />
-                    <small className="field-hint">Normal reference: &lt; 4.0 ng/mL</small>
-                  </div>
-
-                  <div className="input-group">
-                    <label>Clinical T-Stage (Digital Rectal Exam / mpMRI)</label>
-                    <select
-                      value={clinicalProfile.stage}
-                      onChange={(e) => setClinicalProfile({ ...clinicalProfile, stage: e.target.value })}
-                    >
-                      <option>Localized (T1c / T2a)</option>
-                      <option>Localized (T2b / T2c)</option>
-                      <option>Locally advanced (T3a - Extracapsular Extension)</option>
-                      <option>Locally advanced (T3b - Seminal Vesicle Invasion)</option>
-                      <option>Metastatic / N1 / M1</option>
-                    </select>
-                  </div>
-
-                  <div className="input-group">
-                    <label>Biopsy ISUP Grade Group / Gleason Score</label>
+                    <label>Gleason Score</label>
                     <select
                       value={clinicalProfile.gleason}
                       onChange={(e) => setClinicalProfile({ ...clinicalProfile, gleason: e.target.value })}
@@ -712,52 +824,16 @@ export default function App() {
                   </div>
 
                   <div className="input-group">
-                    <label>Family History of Prostate / Breast Cancer</label>
-                    <select
-                      value={clinicalProfile.familyHistory}
-                      onChange={(e) => setClinicalProfile({ ...clinicalProfile, familyHistory: e.target.value })}
-                    >
-                      <option>No</option>
-                      <option>Yes (First-degree relative)</option>
-                      <option>Unknown / Adopted</option>
-                    </select>
-                  </div>
-
-                  <div className="input-group full-width-field">
-                    <label>Comorbidities & Cardiovascular History</label>
+                    <label>PSA (ng/mL)</label>
                     <input
-                      type="text"
-                      placeholder="e.g. Hypertension, Type 2 Diabetes, Coronary Artery Disease"
-                      value={clinicalProfile.comorbidities}
-                      onChange={(e) => setClinicalProfile({ ...clinicalProfile, comorbidities: e.target.value })}
+                      type="number"
+                      step="0.1"
+                      placeholder="14.2"
+                      value={clinicalProfile.psa}
+                      onChange={(e) => setClinicalProfile({ ...clinicalProfile, psa: e.target.value })}
+                      required
                     />
-                  </div>
-
-                  <div className="wizard-actions-bar full-width-field">
-                    <button type="button" className="secondary-action-btn" onClick={() => setStep('auth')}>
-                      Back
-                    </button>
-                    <button type="submit" className="primary-action-btn">
-                      <span>Proceed to Multi-Omics Data Ingestion</span>
-                      <ArrowRight size={16} />
-                    </button>
-                  </div>
-                </form>
-              </div>
-            )}
-
-            {/* STEP 3: MULTI-OMICS UPLOADER */}
-            {step === 'multiomics' && (
-              <div className="panel-surface">
-                <div className="panel-title-bar split-title-bar">
-                  <div className="panel-title-left">
-                    <div className="panel-icon-wrap icon-pulse">
-                      <Dna size={24} />
-                    </div>
-                    <div>
-                      <h3>Biological Multi-Omics Data Ingestion</h3>
-                      <p>Provide CNA, mRNA Transcriptome, RPPA Proteomics, and DNA Methylation datasets.</p>
-                    </div>
+                    <small className="field-hint">Normal reference: &lt; 4.0 ng/mL</small>
                   </div>
                 </div>
 
@@ -897,8 +973,8 @@ export default function App() {
 
                 <div className="wizard-actions-bar">
                   <div className="left-actions">
-                    <button type="button" className="secondary-action-btn" onClick={() => setStep('clinical')}>
-                      Back to Vitals
+                    <button type="button" className="secondary-action-btn" onClick={() => setStep('auth')}>
+                      Back
                     </button>
                     <button type="button" className="text-action-btn" onClick={clearAllFiles}>
                       Clear All Files
@@ -945,9 +1021,19 @@ export default function App() {
                       <Download size={16} />
                       <span>Export JSON</span>
                     </button>
-                    <button className="primary-action-btn" onClick={() => setStep('multiomics')}>
+                    <button
+                      className="secondary-action-btn"
+                      onClick={() => {
+                        setPatientFindingsOpen(true)
+                        setActiveTab('cases')
+                      }}
+                    >
+                      <Users size={16} />
+                      <span>View Saved Cases</span>
+                    </button>
+                    <button className="primary-action-btn" onClick={startAnotherPatient}>
                       <RefreshCw size={16} />
-                      <span>Re-Evaluate</span>
+                      <span>Assess Another Patient</span>
                     </button>
                   </div>
                 </div>
@@ -955,23 +1041,23 @@ export default function App() {
                 {/* Patient Information Strip */}
                 <div className="patient-strip-card">
                   <div className="strip-item">
-                    <label>Patient ID / Email</label>
-                    <strong>{currentUser?.email || result.patient_info?.email || 'Anonymous Patient'}</strong>
+                    <label>Patient Name</label>
+                    <strong>{result.patient_info?.name || clinicalProfile.patientName || 'Unnamed Patient'}</strong>
                   </div>
                   <div className="strip-item">
-                    <label>Age / Gender</label>
-                    <strong>{clinicalProfile.age} Yrs • {clinicalProfile.gender}</strong>
+                    <label>{currentUser?.role === 'doctor' ? 'Doctor' : 'Researcher'}</label>
+                    <strong>{currentUser?.fullName ? `${currentUser.fullName} (${currentUser.email})` : result.patient_info?.email || 'Clinician'}</strong>
                   </div>
                   <div className="strip-item">
-                    <label>Baseline PSA</label>
+                    <label>Age</label>
+                    <strong>{clinicalProfile.age} Yrs</strong>
+                  </div>
+                  <div className="strip-item">
+                    <label>PSA</label>
                     <strong>{clinicalProfile.psa} ng/mL</strong>
                   </div>
                   <div className="strip-item">
-                    <label>Clinical Stage</label>
-                    <strong>{clinicalProfile.stage}</strong>
-                  </div>
-                  <div className="strip-item">
-                    <label>Biopsy Gleason</label>
+                    <label>Gleason Score</label>
                     <strong>{clinicalProfile.gleason}</strong>
                   </div>
                 </div>
@@ -1144,107 +1230,213 @@ export default function App() {
           </div>
         )}
 
-        {/* ============================================================ */}
-        {/* TAB: PATIENT REGISTRY & HISTORY */}
-        {/* ============================================================ */}
-        {activeTab === 'registry' && (
+        {activeTab === 'cases' && (
           <div className="registry-container">
             <div className="registry-header-bar">
               <div>
-                <h2>Patient Registry & Diagnostic History</h2>
-                <p>Track registered patients, past multi-omics runs, and longitudinal risk assessments.</p>
+                <h2>Patient Cases</h2>
+                <p>
+                  {currentUser
+                    ? `Saved risk findings for every patient assessed by ${currentUser.fullName}.`
+                    : 'Sign in with a researcher or doctor account to review saved patient findings.'}
+                </p>
               </div>
-              <div className="search-box">
-                <Search size={16} />
-                <input
-                  type="text"
-                  placeholder="Search by patient name or email..."
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                />
-              </div>
+              {currentUser && (
+                <div className="search-box">
+                  <Search size={16} />
+                  <input
+                    type="text"
+                    placeholder="Search by patient name..."
+                    value={caseQuery}
+                    onChange={(e) => setCaseQuery(e.target.value)}
+                  />
+                </div>
+              )}
             </div>
 
-            <div className="registry-split-layout">
-              {/* Patients Directory */}
-              <div className="panel-surface directory-panel">
-                <h4>Registered Patients ({filteredPatients.length})</h4>
-                <div className="patients-list">
-                  {filteredPatients.length === 0 ? (
-                    <p className="empty-state">No registered patients found. Register a new patient in the assessment wizard.</p>
-                  ) : (
-                    filteredPatients.map((p, idx) => (
-                      <div
-                        key={idx}
-                        className={`patient-list-card ${selectedPatientHistory === p.email ? 'selected-patient' : ''}`}
-                        onClick={() => fetchPatientHistory(p.email)}
-                      >
-                        <div className="patient-card-header">
-                          <UserCheck size={18} className="patient-avatar-icon" />
-                          <div>
-                            <strong>{p.fullName || 'Patient'}</strong>
-                            <small>{p.email}</small>
+            {!currentUser ? (
+              <div className="panel-surface history-placeholder">
+                <Users size={36} />
+                <p>Sign in, then run assessments for as many patients as you need. Each result is stored with this account.</p>
+                <button className="primary-action-btn" onClick={() => { setActiveTab('assessment'); setStep('auth') }}>
+                  <Lock size={16} />
+                  <span>Sign In</span>
+                </button>
+              </div>
+            ) : (
+              <div className={`registry-split-layout ${patientFindingsOpen ? 'mobile-findings-open' : ''}`}>
+                <div className="panel-surface directory-panel">
+                  <h4>Patients ({patientGroups.length})</h4>
+                  <div className="patients-list">
+                    {findingsLoading ? (
+                      <p className="empty-state">Loading saved findings...</p>
+                    ) : patientGroups.length === 0 ? (
+                      <p className="empty-state">No saved cases yet. Assess a patient, then return to this screen.</p>
+                    ) : (
+                      patientGroups.map(([name, items]) => {
+                        const latest = items[0]
+                        return (
+                          <div
+                            key={name}
+                            className={`patient-list-card ${selectedName === name ? 'selected-patient' : ''}`}
+                            onClick={() => handleSelectPatient(name)}
+                          >
+                            <div className="patient-card-header">
+                              <Users size={18} className="patient-avatar-icon" />
+                              <div>
+                                <strong>{name}</strong>
+                                <small>{items.length} saved {items.length === 1 ? 'finding' : 'findings'}</small>
+                              </div>
+                            </div>
+                            <div className="patient-meta-row">
+                              <span className={`risk-tag ${riskTagClass(latest.risk_level)}`}>{latest.risk_level}</span>
+                              <span>Age {latest.patient_age || 'N/A'}</span>
+                              <span>PSA {latest.psa ?? 'N/A'}</span>
+                            </div>
                           </div>
-                        </div>
-                        <div className="patient-meta-row">
-                          <span>PSA: {p.profile?.psa || 'N/A'} ng/mL</span>
-                          <span>Stage: {p.profile?.stage || 'N/A'}</span>
-                        </div>
-                      </div>
-                    ))
+                        )
+                      })
+                    )}
+                  </div>
+                </div>
+
+                <div ref={historyPanelRef} className="panel-surface history-panel">
+                  <div className="history-panel-header">
+                    <div>
+                      <h4>
+                        {selectedName
+                          ? `All Findings for ${selectedName} (${selectedFindings.length})`
+                          : 'Saved findings'}
+                      </h4>
+                    </div>
+                    {selectedName && (
+                      <button
+                        type="button"
+                        className="secondary-action-btn mobile-back-btn"
+                        onClick={() => setPatientFindingsOpen(false)}
+                      >
+                        <ArrowLeft size={15} />
+                        <span>All Patients</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {!selectedName ? (
+                    <div className="history-placeholder">
+                      <Clock size={36} />
+                      <p>Click a patient to open every risk assessment and omics finding saved under your account.</p>
+                    </div>
+                  ) : (
+                    <div className="history-timeline">
+                      {selectedFindings.map((item, idx) => {
+                        const hasModalityScores =
+                          item.modality_scores && Object.keys(item.modality_scores).length > 0
+                        const biomarkers = item.biomarkers || []
+                        const nomogram = item.clinical_nomogram || {}
+                        return (
+                          <div key={`${item.id ?? item.timestamp}-${item.patient_name}-${idx}`} className="timeline-card">
+                            <div className="timeline-header">
+                              <div className="timeline-badges">
+                                <span className={`risk-tag ${riskTagClass(item.risk_level)}`}>{item.risk_level}</span>
+                                {item.confidence_badge && (
+                                  <span className="finding-badge-muted">{item.confidence_badge}</span>
+                                )}
+                              </div>
+                              <div className="timeline-header-actions">
+                                <span className="timeline-date">{new Date(item.timestamp).toLocaleString()}</span>
+                                <button
+                                  type="button"
+                                  className="open-report-btn"
+                                  onClick={() => openFindingInReport(item)}
+                                >
+                                  <FileText size={14} />
+                                  <span>Full Report</span>
+                                </button>
+                              </div>
+                            </div>
+
+                            <div className="timeline-stats">
+                              <div>
+                                <span>Age:</span>
+                                <strong>{item.patient_age || 'N/A'}</strong>
+                              </div>
+                              <div>
+                                <span>High Risk Prob:</span>
+                                <strong>{Number(item.high_risk_probability || 0).toFixed(1)}%</strong>
+                              </div>
+                              <div>
+                                <span>Low Risk Prob:</span>
+                                <strong>{Number(item.low_risk_probability || 0).toFixed(1)}%</strong>
+                              </div>
+                              <div>
+                                <span>PSA Level:</span>
+                                <strong>{item.psa} ng/mL</strong>
+                              </div>
+                              <div>
+                                <span>Gleason / Stage:</span>
+                                <strong>{item.clinical_stage || 'N/A'}</strong>
+                              </div>
+                              {nomogram.nccn_risk_group && (
+                                <div>
+                                  <span>NCCN Group:</span>
+                                  <strong>{nomogram.nccn_risk_group}</strong>
+                                </div>
+                              )}
+                            </div>
+
+                            {nomogram.prognosis_summary && (
+                              <div className="timeline-prognosis">
+                                <small>Clinical Prognosis:</small>
+                                <p>{nomogram.prognosis_summary}</p>
+                              </div>
+                            )}
+
+                            {hasModalityScores && (
+                              <div className="timeline-modalities">
+                                <small>Multi-Omics Modality Scores:</small>
+                                <div className="timeline-modality-grid">
+                                  <span>CNA: <strong>{Number(item.modality_scores?.cna ?? 0).toFixed(1)}%</strong></span>
+                                  <span>mRNA: <strong>{Number(item.modality_scores?.mrna ?? 0).toFixed(1)}%</strong></span>
+                                  <span>Protein: <strong>{Number(item.modality_scores?.protein ?? 0).toFixed(1)}%</strong></span>
+                                  <span>Methylation: <strong>{Number(item.modality_scores?.methylation ?? 0).toFixed(1)}%</strong></span>
+                                </div>
+                              </div>
+                            )}
+
+                            {biomarkers.length > 0 && (
+                              <div className="timeline-biomarkers">
+                                <small>Key Biomarkers ({biomarkers.length}):</small>
+                                <div className="timeline-biomarker-list">
+                                  {biomarkers.map((b, bIdx) => (
+                                    <span
+                                      key={`${b.biomarker}-${bIdx}`}
+                                      className={`biomarker-chip ${b.status?.includes('Elevated') ? 'chip-elevated' : 'chip-normal'}`}
+                                    >
+                                      {b.biomarker}: {b.status}
+                                    </span>
+                                  ))}
+                                </div>
+                              </div>
+                            )}
+
+                            {item.recommendations && item.recommendations.length > 0 && (
+                              <div className="timeline-recs">
+                                <small>Clinical Recommendations ({item.recommendations.length}):</small>
+                                <ul className="timeline-recs-list">
+                                  {item.recommendations.map((rec, rIdx) => (
+                                    <li key={rIdx}>{rec}</li>
+                                  ))}
+                                </ul>
+                              </div>
+                            )}
+                          </div>
+                        )
+                      })}
+                    </div>
                   )}
                 </div>
               </div>
-
-              {/* Diagnostic History Details */}
-              <div className="panel-surface history-panel">
-                <h4>Diagnostic History {selectedPatientHistory && `for ${selectedPatientHistory}`}</h4>
-                {!selectedPatientHistory ? (
-                  <div className="history-placeholder">
-                    <Clock size={36} />
-                    <p>Select a patient from the list on the left to view their diagnostic timeline and past risk evaluations.</p>
-                  </div>
-                ) : historyList.length === 0 ? (
-                  <div className="history-placeholder">
-                    <FileSpreadsheet size={36} />
-                    <p>No historical diagnoses recorded for this patient yet. Execute a multi-omics prediction to log an evaluation.</p>
-                  </div>
-                ) : (
-                  <div className="history-timeline">
-                    {historyList.map((item, idx) => (
-                      <div key={idx} className="timeline-card">
-                        <div className="timeline-header">
-                          <span className={`risk-tag ${item.risk_level === 'High Risk' ? 'tag-high' : 'tag-low'}`}>
-                            {item.risk_level}
-                          </span>
-                          <span className="timeline-date">{new Date(item.timestamp).toLocaleString()}</span>
-                        </div>
-                        <div className="timeline-stats">
-                          <div>
-                            <span>High Risk Prob:</span>
-                            <strong>{item.high_risk_probability?.toFixed(1)}%</strong>
-                          </div>
-                          <div>
-                            <span>PSA Level:</span>
-                            <strong>{item.psa} ng/mL</strong>
-                          </div>
-                          <div>
-                            <span>Stage:</span>
-                            <strong>{item.clinical_stage}</strong>
-                          </div>
-                        </div>
-                        {item.recommendations && item.recommendations.length > 0 && (
-                          <div className="timeline-recs">
-                            <small>Primary Recommendation:</small>
-                            <p>{item.recommendations[0]}</p>
-                          </div>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            </div>
+            )}
           </div>
         )}
 
